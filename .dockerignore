@@ -1,0 +1,15 @@
+node_modules
+.git
+.github
+.gitignore
+test
+evidence
+ansible
+Jenkinsfile
+Dockerfile
+.dockerignore
+*.md
+*.pdf
+*.log
+.env*
+*.pem

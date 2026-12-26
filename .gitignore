@@ -1,0 +1,15 @@
+node_modules/
+coverage/
+*.log
+.env
+.env.*
+*.pem
+*.key
+*.ppk
+credentials*
+.aws/
+.inventory-lab/
+# Local working notes, evidence and the exam PDF stay out of the public repo
+PROGRESS.md
+evidence/
+*_FinalLab.pdf
