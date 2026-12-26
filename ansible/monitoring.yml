@@ -1,0 +1,103 @@
+# Installs Prometheus and node_exporter as systemd services.
+- name: Set up monitoring
+  hosts: lab
+  become: true
+  vars:
+    prometheus_version: 3.13.7
+    node_exporter_version: 1.13.1
+    components:
+      - { name: prometheus, version: "{{ prometheus_version }}", binaries: [prometheus, promtool] }
+      - { name: node_exporter, version: "{{ node_exporter_version }}", binaries: [node_exporter] }
+
+  tasks:
+    - name: Create the service users
+      ansible.builtin.user:
+        name: "{{ item.name }}"
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+      loop: "{{ components }}"
+
+    # The checksum is checked against the project's published list.
+    - name: Download the releases and verify their checksums
+      ansible.builtin.get_url:
+        url: "{{ base }}/{{ archive }}"
+        checksum: "sha256:{{ base }}/sha256sums.txt"
+        dest: "/opt/{{ archive }}"
+        mode: "0644"
+      vars:
+        base: "https://github.com/prometheus/{{ item.name }}/releases/download/v{{ item.version }}"
+        archive: "{{ item.name }}-{{ item.version }}.linux-amd64.tar.gz"
+      loop: "{{ components }}"
+
+    - name: Unpack the releases
+      ansible.builtin.unarchive:
+        src: "/opt/{{ item.name }}-{{ item.version }}.linux-amd64.tar.gz"
+        dest: /opt
+        remote_src: true
+        owner: root
+        group: root
+        creates: "/opt/{{ item.name }}-{{ item.version }}.linux-amd64/{{ item.name }}"
+      loop: "{{ components }}"
+
+    - name: Install the programs
+      ansible.builtin.copy:
+        src: "/opt/{{ item.0.name }}-{{ item.0.version }}.linux-amd64/{{ item.1 }}"
+        dest: "/usr/local/bin/{{ item.1 }}"
+        remote_src: true
+        mode: "0755"
+      loop: "{{ components | subelements('binaries') }}"
+      loop_control:
+        label: "{{ item.1 }}"
+      notify: ["Restart prometheus", "Restart node_exporter"]
+
+    - name: Create the Prometheus folders
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: prometheus
+        mode: "0750"
+      loop:
+        - { path: /etc/prometheus, owner: root }
+        - { path: /var/lib/prometheus, owner: prometheus }
+
+    - name: Install the alert rules
+      ansible.builtin.copy:
+        src: alerts.yml
+        dest: /etc/prometheus/alerts.yml
+        group: prometheus
+        mode: "0640"
+        validate: /usr/local/bin/promtool check rules %s
+      notify: Restart prometheus
+
+    - name: Configure Prometheus
+      ansible.builtin.template:
+        src: prometheus.yml.j2
+        dest: /etc/prometheus/prometheus.yml
+        group: prometheus
+        mode: "0640"
+        validate: /usr/local/bin/promtool check config %s
+      notify: Restart prometheus
+
+    - name: Create the services
+      ansible.builtin.template:
+        src: "{{ item.name }}.service.j2"
+        dest: "/etc/systemd/system/{{ item.name }}.service"
+        mode: "0644"
+      loop: "{{ components }}"
+      notify: ["Restart prometheus", "Restart node_exporter"]
+
+    - name: Start the services on boot
+      ansible.builtin.systemd_service:
+        name: "{{ item.name }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+      loop: "{{ components }}"
+
+  handlers:
+    - name: Restart prometheus
+      ansible.builtin.systemd_service: { name: prometheus, state: restarted, daemon_reload: true }
+    - name: Restart node_exporter
+      ansible.builtin.systemd_service: { name: node_exporter, state: restarted, daemon_reload: true }

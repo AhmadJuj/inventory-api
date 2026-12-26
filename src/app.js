@@ -1,12 +1,22 @@
 const express = require('express');
+const client = require('prom-client');
 const { calculateRemaining } = require('./stock');
 
 const app = express();
 app.use(express.json());
 
+// Collects default metrics such as CPU, memory and event loop delay.
+client.collectDefaultMetrics();
+
 // Shows that the application is running.
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', message: 'Inventory API is running' });
+});
+
+// Prometheus reads the application metrics from here.
+app.get('/metrics', async (req, res) => {
+  res.set('Content-Type', client.register.contentType);
+  res.send(await client.register.metrics());
 });
 
 // Returns the remaining stock: quantity minus sold.
