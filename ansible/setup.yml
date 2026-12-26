@@ -1,0 +1,160 @@
+# Installs Docker, Node.js, Java and Jenkins on the EC2 instance.
+# The Jenkins password is passed in at run time and is never stored in this repo.
+- name: Prepare the CI/CD server
+  hosts: lab
+  become: true
+  vars:
+    node_major: 24
+    plugin_manager_version: 2.17.0
+    plugin_manager_sha256: 791f4b82363b6ee5686c180cb203237b4452d25154102caa3c960d662714f497
+    jenkins_home: /var/lib/jenkins
+    repo_url: https://github.com/AhmadJuj/inventory-api.git
+    jenkins_plugins:
+      - configuration-as-code
+      - git
+      - job-dsl
+      - pipeline-graph-view
+      - workflow-aggregator
+
+  tasks:
+    - name: Check that a Jenkins password was supplied
+      ansible.builtin.assert:
+        that: jenkins_admin_password | default('') | length >= 20
+        quiet: true
+      no_log: true
+
+    # Swap gives a 2 GB server some room while Jenkins builds images.
+    - name: Create a 2 GB swap file
+      ansible.builtin.command:
+        cmd: dd if=/dev/zero of=/swapfile bs=1M count=2048
+        creates: /swapfile
+      register: swapfile
+
+    - name: Protect the swap file
+      ansible.builtin.file:
+        path: /swapfile
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Turn on the swap file
+      ansible.builtin.shell: mkswap /swapfile && swapon /swapfile
+      when: swapfile is changed
+
+    - name: Keep swap after a reboot
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: /swapfile none swap sw 0 0
+
+    - name: Install Java and basic tools
+      ansible.builtin.apt:
+        name: [ca-certificates, curl, fontconfig, git, openjdk-21-jre-headless]
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Download the package signing keys
+      ansible.builtin.get_url:
+        url: "{{ item.url }}"
+        dest: "/etc/apt/keyrings/{{ item.name }}.asc"
+        mode: "0644"
+      loop:
+        - { name: docker, url: "https://download.docker.com/linux/ubuntu/gpg" }
+        - { name: nodesource, url: "https://deb.nodesource.com/gpgkey/nodesource.gpg.key" }
+        - { name: jenkins, url: "https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key" }
+
+    - name: Add the package repositories
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/{{ item.name }}.asc] {{ item.repo }}"
+        filename: "{{ item.name }}"
+      loop:
+        - { name: docker, repo: "https://download.docker.com/linux/ubuntu {{ ansible_facts['distribution_release'] }} stable" }
+        - { name: nodesource, repo: "https://deb.nodesource.com/node_{{ node_major }}.x nodistro main" }
+        - { name: jenkins, repo: "https://pkg.jenkins.io/debian-stable binary/" }
+
+    - name: Install Docker and Node.js
+      ansible.builtin.apt:
+        name: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, nodejs]
+
+    - name: Create the Jenkins service settings folder
+      ansible.builtin.file:
+        path: /etc/systemd/system/jenkins.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Configure the Jenkins service
+      ansible.builtin.template:
+        src: jenkins-override.conf.j2
+        dest: /etc/systemd/system/jenkins.service.d/override.conf
+        mode: "0644"
+      notify: Restart Jenkins
+
+    - name: Install Jenkins
+      ansible.builtin.apt:
+        name: jenkins
+
+    - name: Let Jenkins use Docker
+      ansible.builtin.user:
+        name: jenkins
+        groups: docker
+        append: true
+      notify: Restart Jenkins
+
+    - name: Download the Jenkins plugin manager
+      ansible.builtin.get_url:
+        url: "https://github.com/jenkinsci/plugin-installation-manager-tool/releases/download/{{ plugin_manager_version }}/jenkins-plugin-manager-{{ plugin_manager_version }}.jar"
+        dest: /opt/jenkins-plugin-manager.jar
+        checksum: "sha256:{{ plugin_manager_sha256 }}"
+        mode: "0644"
+
+    - name: Install the Jenkins plugins
+      ansible.builtin.command:
+        cmd: >-
+          runuser -u jenkins -- java -jar /opt/jenkins-plugin-manager.jar
+          --war /usr/share/java/jenkins.war
+          --plugin-download-directory {{ jenkins_home }}/plugins
+          --plugins {{ jenkins_plugins | join(' ') }}
+        creates: "{{ jenkins_home }}/plugins/configuration-as-code.jpi"
+      notify: Restart Jenkins
+
+    - name: Create the Jenkins configuration folders
+      ansible.builtin.file:
+        path: "{{ jenkins_home }}/{{ item }}"
+        state: directory
+        owner: jenkins
+        group: jenkins
+        mode: "0700"
+      loop: [casc, casc-secrets]
+
+    - name: Store the Jenkins admin password on the server
+      ansible.builtin.copy:
+        content: "{{ jenkins_admin_password }}"
+        dest: "{{ jenkins_home }}/casc-secrets/ADMIN_PASSWORD"
+        owner: jenkins
+        group: jenkins
+        mode: "0600"
+      no_log: true
+      notify: Restart Jenkins
+
+    - name: Configure the Jenkins user, access rules and pipeline job
+      ansible.builtin.template:
+        src: jenkins.yaml.j2
+        dest: "{{ jenkins_home }}/casc/jenkins.yaml"
+        owner: jenkins
+        group: jenkins
+        mode: "0600"
+      notify: Restart Jenkins
+
+    - name: Start Docker and Jenkins on boot
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+      loop: [docker, jenkins]
+
+  handlers:
+    - name: Restart Jenkins
+      ansible.builtin.systemd_service:
+        name: jenkins
+        state: restarted
+        daemon_reload: true
